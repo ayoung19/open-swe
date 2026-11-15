@@ -95,15 +95,11 @@ def _rich_text_element(element: object) -> str:
 
 
 def _block_lines(block: object, rich_text: bool) -> list[str]:  # noqa: PLR0911 - one return per block type
-    """``rich_text``: render rich_text blocks.
-
-    Slack mirrors a person's rich_text into ``text``, but bots can send a short
-    ``text`` and the details in rich_text.
-    """
+    """Render blocks, including rich_text when it is not mirrored in ``text``."""
     if not isinstance(block, Mapping):
         return []
     kind = block.get("type")
-    if kind in ("header", "markdown"):
+    if kind in ("header", "markdown", "raw_text"):
         return _present([_text_of(block.get("text"))])
     if kind == "section":
         return _present(
@@ -120,6 +116,11 @@ def _block_lines(block: object, rich_text: bool) -> list[str]:  # noqa: PLR0911 
         return _present([_linked(label, block.get("image_url"))])
     if kind == "video":
         return _present([_linked(_text_of(block.get("title")), block.get("title_url"))])
+    if kind == "table":
+        return [
+            " | ".join(" ".join(_block_lines(cell, rich_text=True)) for cell in _items(row))
+            for row in _items(block.get("rows"))
+        ]
     if kind == "rich_text" and rich_text:
         return [
             _rich_text_element(element)
@@ -186,14 +187,15 @@ def _line_keys(text: object) -> list[str]:
 
 
 def render_slack_rich_content(raw_event: object, shown: str | None = None) -> str | None:
-    """Text for a Slack event's blocks and attachments.
-
-    ``None`` when they add nothing beyond ``text`` and ``shown`` (the text the
-    agent already gets).
-    """
+    """Render blocks and attachments that add content beyond ``text`` and ``shown``."""
     if not isinstance(raw_event, Mapping):
         return None
-    rich_text = raw_event.get("bot_id") is not None or raw_event.get("subtype") == "bot_message"
+    rich_text = (
+        raw_event.get("bot_id") is not None
+        or raw_event.get("subtype") == "bot_message"
+        or not raw_event.get("text")
+        or raw_event.get("text") == "This message contains interactive elements."
+    )
     # Only lines the agent already has are dropped: repeats between attachments
     # (batched alerts) or inside code blocks are real content.
     shown_keys = {*_line_keys(raw_event.get("text")), *_line_keys(shown)}

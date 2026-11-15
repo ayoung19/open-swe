@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx2
+from managed_deepagents import render_slack_rich_content
 from pydantic import BaseModel, ConfigDict, ValidationError
 from runtime_api.slack import SlackNotice
 from slack_sdk.errors import SlackApiError
@@ -451,9 +452,12 @@ def format_slack_messages_for_prompt(
     lines: list[str] = []
     for message in messages:
         forwarded = format_forwarded_slack_attachments(message.get("attachments"))
+        content = str(message.get("text", ""))
+        if content == "This message contains interactive elements.":
+            content = render_slack_rich_content(message) or content
         text = label_slack_user_mentions(
             replace_bot_mention_with_username(
-                str(message.get("text", "")),
+                content,
                 bot_user_id=bot_user_id,
                 bot_username=bot_username,
             ),

@@ -138,6 +138,7 @@ if TYPE_CHECKING:
         SlackMessageEvent,
         SlackMessageKey,
     )
+    from managed_deepagents._channels.slack.message_content import render_slack_rich_content
     from managed_deepagents._channels.slack.status import (
         SlackStatusChoice,
         SlackStatusChooser,
@@ -429,6 +430,7 @@ _EXPORTS: dict[str, str] = {
     "define_sandbox": "managed_deepagents.namespaces",
     "define_schedule": "managed_deepagents.schedules",
     "open_sandbox": "managed_deepagents.sandbox",
+    "render_slack_rich_content": "managed_deepagents._channels.slack.message_content",
     "replace_sandbox": "managed_deepagents.sandbox",
     "reply": "managed_deepagents._channels.reply",
     "schedules": "managed_deepagents._runtime_schedules",
@@ -663,6 +665,7 @@ __all__ = [
     "define_sandbox",
     "define_schedule",
     "open_sandbox",
+    "render_slack_rich_content",
     "replace_sandbox",
     "reply",
     "schedules",

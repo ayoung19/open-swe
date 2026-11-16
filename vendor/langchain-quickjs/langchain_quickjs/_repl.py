@@ -46,11 +46,10 @@ from langchain_quickjs._format import (
     format_handle,
     stringify,
 )
+from langchain_quickjs._prompt import CodeNames
 from langchain_quickjs._ptc import (
     ToolResolver,
     UnresolvedToolError,
-    is_valid_js_identifier,
-    to_camel_case,
 )
 from langchain_quickjs._subagent import (
     call_subagent_task_tool,
@@ -522,17 +521,8 @@ class _ThreadREPL:
 
     async def _ainstall_tools(self, tools: Sequence[BaseTool]) -> None:
         ctx = self._require_ctx()
-        name_to_tool: dict[str, BaseTool] = {}
-        for tool in tools:
-            camel = to_camel_case(tool.name)
-            if not is_valid_js_identifier(camel):
-                logger.warning(
-                    "Skipping PTC tool %r: %r is not a valid JS identifier",
-                    tool.name,
-                    camel,
-                )
-                continue
-            name_to_tool[camel] = tool
+        names = CodeNames.of_tools(tools).names
+        name_to_tool = {names[tool.name]: tool for tool in tools}
         target_names = frozenset(name_to_tool)
         if target_names == self._active_tool_names and self._tools_installed:
             # Fast path: stable toolset, nothing to do. Keep the bridge's

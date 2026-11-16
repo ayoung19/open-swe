@@ -1183,7 +1183,18 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
                 "headers": {"Authorization": "private-token"},
                 "namespace": ["managed_tools", "private-owner", "private-gateway"],
             }
-            surface.dynamic = DynamicToolMiddleware({"MCP": [search, integration("mcp.dotted")]})
+            surface.dynamic = DynamicToolMiddleware(
+                {
+                    "MCP": [
+                        search,
+                        integration("mcp.dotted"),
+                        integration("connect_managed_tools"),
+                        integration(
+                            "mcp_lmt_notion_2ba201a8-8751-427f-92b5-dd3ede30551c_n_f3391e2388"
+                        ),
+                    ]
+                }
+            )
             surface.base_tools = [
                 integration(name)
                 for name in (
@@ -1213,7 +1224,9 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     operations = catalog["operations"]
     assert isinstance(operations, list)
     names = {op["name"] for op in operations if isinstance(op, dict)}
-    assert {"mcp.dotted", "web_search", "manage_thread", "slack_reply"} <= names
+    assert {"web_search", "manage_thread", "slack_reply"} <= names
+    assert not any(name.startswith("mcp") for name in names)
+    assert "connect_managed_tools" not in names
     assert "message_task_thread" in names
     # An integration called only from code: kept on the backend.
     assert "mcp_search" not in names
@@ -1307,6 +1320,67 @@ async def test_mda_catalog_leaves_integrations_and_code_mode_to_mda(
     resolved = index.resolve("mcpSearch")
     assert resolved is not None and resolved.name == "mcp_search"
     assert index.resolve("load_integration_tools") is None
+
+
+@pytest.mark.parametrize("code_mode", [False, True])
+async def test_integration_identifiers_route_without_direct_schemas(code_mode: bool) -> None:
+    from runtime_api.tool_search import ToolIndex
+
+    from openswe.agent_api.run_catalog import RunCatalog
+    from openswe.sandboxes.tool_runtime import ModelChoice, SurfaceModels
+
+    names = [
+        "mcp_lmt_notion_2ba201a8-8751-427f-92b5-dd3ede30551c_n_f3391e2388",
+        "mcp_search",
+        "alreadyValid",
+        "mcp.dotted",
+        "2search",
+        "mcp-2search",
+        "mcp_2search",
+        "mcpSearch",
+        "mcpSearch_2",
+        "connect_managed_tools",
+    ]
+
+    class IntegrationTool(BaseTool):
+        def _run(self) -> str:
+            raise NotImplementedError
+
+        async def _arun(self) -> str:
+            return self.name
+
+    surface = ToolSurface(code_mode=code_mode)
+    for name in names:
+        surface.tools[name] = IntegrationTool(name=name, description=name)
+    surface.integration_names = names
+    choice = ModelChoice("openai:gpt-6.1-sol", {})
+    surface.models = SurfaceModels(main=choice, subagent=choice, use_gateway=False)
+    planned = RunCatalog(RunKind(), RUN, surface, {"configurable": {}})
+    catalog = planned.build()
+    assert catalog.operations == []
+    assert catalog.search_tools is True
+    index = ToolIndex(planned.tool_set().tools)
+    identifiers = set()
+    for name in names:
+        found = index.search(name)[0]
+        assert found.name == name
+        assert index.resolve(name) == found
+        assert await surface.tools[found.name].ainvoke({}) == name
+        if name == "connect_managed_tools":
+            assert found.code_name is None
+            continue
+        assert found.code_name is not None
+        assert found.code_name not in identifiers
+        identifiers.add(found.code_name)
+        resolved = index.resolve(found.code_name)
+        assert resolved == found
+        assert await surface.tools[resolved.name].ainvoke({}) == name
+        if found.code_name != name:
+            assert found.code_name not in names
+    assert index.resolve("mcpSearch").code_name == "mcpSearch"
+    assert index.resolve("alreadyValid").code_name == "alreadyValid"
+    assert index.resolve("mcp.dotted").code_name == "mcp_dotted"
+    assert index.resolve("2search").code_name == "_2search"
 
 
 @pytest.mark.usefixtures("registry_db")

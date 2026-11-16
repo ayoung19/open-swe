@@ -44,6 +44,7 @@ from runtime_api.loop import RunSender, RunStarted
 warnings.filterwarnings("ignore", module="langchain_core._api.deprecation")
 
 import asyncio
+import re
 from dataclasses import replace
 
 # Suppress Pydantic v1 compatibility warnings from langchain on Python 3.14+
@@ -57,7 +58,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool
 from langchain_core.tools import tool as as_tool
-from langchain_quickjs._ptc import is_valid_ptc_tool_name, to_camel_case
+from langchain_quickjs._ptc import to_camel_case
 from langsmith.sandbox import SandboxRetryableConnectionError
 from runtime_api.models import DEFAULT_LLM_MAX_TOKENS, make_model, provider_model_kwargs
 
@@ -1027,7 +1028,7 @@ _DIRECT_IN_CODE_MODE = SANDBOX_TOOL_NAMES | {SEARCH_TOOLS, "monitor", "web_searc
 
 def callable_from_code(name: str) -> bool:
     """Whether code mode can offer a tool as ``tools.<camelCaseName>``."""
-    return name not in _NOT_FROM_CODE and is_valid_ptc_tool_name(name)
+    return name not in _NOT_FROM_CODE
 
 
 def direct_and_from_code(name: str) -> bool:
@@ -1037,7 +1038,10 @@ def direct_and_from_code(name: str) -> bool:
 
 def code_name(name: str) -> str | None:
     """The name code mode calls a tool by, as ``tools.<name>``, if it can."""
-    return to_camel_case(name) if callable_from_code(name) else None
+    if not callable_from_code(name):
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_$]", "_", to_camel_case(name)) or "_"
+    return f"_{safe}" if safe[0].isdigit() else safe
 
 
 _QUICK_CALLS = frozenset(

@@ -135,6 +135,18 @@ class RunCatalog:
         }
         # A bridged client's own tool of the same name is the client's to run.
         clients = {spec.name for spec in RunConfig.from_config(self.config).client_tools}
+        reserved = set(tools)
+        names: dict[str, str | None] = {}
+        for name in sorted(reserved, key=lambda name: (code_name(name) != name, name)):
+            base = code_name(name)
+            candidate = base
+            suffix = 2
+            while candidate is not None and (
+                candidate in names.values() or (candidate in reserved and candidate != name)
+            ):
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            names[name] = candidate
         return [
             ToolSpec(
                 name=described.name,
@@ -142,7 +154,7 @@ class RunCatalog:
                 parameters=described.parameters,
                 reads=(injections := Injections.of(tools[described.name])).reads,
                 reads_all=injections.reads_all,
-                code_name=code_name(described.name),
+                code_name=names[described.name],
                 seconds=call_seconds(described.name),
                 connections=(connections := operation_connections(described.name, self.config)),
                 runtime_runs=described.name not in clients
@@ -189,7 +201,7 @@ class RunCatalog:
         # Integrations stay on the backend, which finds them for the run's search and its
         # code mode: listing hundreds of them would put about a megabyte in every run's
         # context. The run's own tools stay listed, so the model knows them unsearched.
-        withheld = from_code_only & set(surface.integration_names)
+        withheld = tools.keys() & set(surface.integration_names)
         searches = surface.code_mode or bool(withheld)
         offered = tools.keys() | _FILE_TOOLS | ({SEARCH_TOOLS} if searches else set())
         # Code mode calls tools past the model's list, so what the run excludes stays out.

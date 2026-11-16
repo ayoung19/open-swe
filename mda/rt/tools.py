@@ -363,6 +363,7 @@ def operation_tool(
     return StructuredTool.from_function(
         coroutine=operate,
         name=spec.name,
+        metadata={"code_name": spec.code_name},
         description=spec.description,
         args_schema=spec.parameters,
     )

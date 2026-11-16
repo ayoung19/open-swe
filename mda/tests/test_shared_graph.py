@@ -1891,3 +1891,40 @@ async def test_a_tool_result_the_interpreter_cannot_take_fails_the_eval_not_the_
         assert (await repl.eval_async("kept")).result == "1"
     finally:
         await registry.aevict("nest")
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_installed_code_identifiers_invoke_the_original_operations(
+    monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls, assigned: bool
+) -> None:
+    aliases = {
+        "mcp_lmt_notion_2ba201a8-8751-427f-92b5-dd3ede30551c_n_f3391e2388": "mcpLmtNotion_2ba201a8_8751_427f_92b5Dd3ede30551cNF3391e2388",
+        "mcp.dotted": "mcp_dotted",
+        "2search": "_2search",
+        "mcp_search": "mcpSearch_3",
+        "mcpSearch": "mcpSearch",
+        "mcpSearch_2": "mcpSearch_2",
+    }
+    operations = [
+        ToolSpec(
+            name=name,
+            code_name=alias if assigned else None,
+            description="Integration.",
+            parameters={},
+            grant="grant",
+        )
+        for name, alias in aliases.items()
+    ]
+    code = "; ".join(f"await tools.{alias}({{}})" for alias in aliases.values())
+    replies = [
+        AIMessage(content="", tool_calls=[ToolCall(name="eval", args={"code": code}, id="eval")]),
+        AIMessage(content="done"),
+    ]
+    monkeypatch.setattr(agent, "_DEFAULT_MODEL", GenericFakeChatModel(messages=iter(replies)))
+    catalog = _catalog("lookup", "grant").model_copy(
+        update={"operations": operations, "code_only": list(aliases)}
+    )
+    await _run(InMemoryStore(), "identifiers", _context("agent", "token", catalog))
+    assert [detail for hook, _, detail in backend_calls if hook == "operation"] == [
+        f"{name}:grant" for name in aliases
+    ]

@@ -12,7 +12,7 @@ from langchain_core.utils.json_schema import dereference_refs
 from pydantic import TypeAdapter
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from langchain_core.tools import BaseTool
 
@@ -384,8 +384,44 @@ def render_eval_tool_description(*, mode: Literal["thread", "turn", "call"]) -> 
 
 
 def to_camel_case(name: str) -> str:
-    """Convert `snake_case` / `kebab-case` → `camelCase`."""
-    return _CAMEL_SEP.sub(lambda m: m.group(1).upper(), name)
+    """Convert a tool name to a valid camelCase JavaScript identifier."""
+    camel = _CAMEL_SEP.sub(lambda m: m.group(1).upper(), name)
+    safe = re.sub(r"[^A-Za-z0-9_$]", "_", camel) or "_"
+    return f"_{safe}" if safe[0].isdigit() else safe
+
+
+class CodeNames:
+    """Unambiguous code identifiers for a complete tool set."""
+
+    def __init__(
+        self, names: Sequence[str], assigned: Mapping[str, str] | None = None
+    ) -> None:
+        self.names = dict(assigned or {})
+        reserved = set(names) | set(self.names.values())
+        for name in sorted(
+            set(names), key=lambda name: (to_camel_case(name) != name, name)
+        ):
+            if name in self.names:
+                continue
+            base = to_camel_case(name)
+            candidate = base
+            suffix = 2
+            while candidate in self.names.values() or (
+                candidate in reserved and candidate != name
+            ):
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            self.names[name] = candidate
+
+    @classmethod
+    def of_tools(cls, tools: Sequence[BaseTool]) -> CodeNames:
+        """Use host-assigned identifiers when tools belong to a larger catalog."""
+        assigned: dict[str, str] = {}
+        for tool in tools:
+            alias = (tool.metadata or {}).get("code_name")
+            if isinstance(alias, str) and is_valid_js_identifier(alias):
+                assigned[tool.name] = alias
+        return cls([tool.name for tool in tools], assigned)
 
 
 def is_valid_js_identifier(name: str) -> bool:
@@ -403,8 +439,9 @@ def render_ptc_prompt(tools: Sequence[BaseTool], *, tool_name: str = "eval") -> 
     if not tools:
         return ""
     blocks: list[str] = []
+    names = CodeNames.of_tools(tools).names
     for tool in tools:
-        camel = to_camel_case(tool.name)
+        camel = names[tool.name]
         schema = _safe_json_schema(tool)
         return_type = _render_return_type(tool)
         signature = _render_signature(camel, schema, return_type=return_type)

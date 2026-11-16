@@ -10,6 +10,7 @@ from openswe.run_config import RunConfig
 from openswe.runtime import get_cached_sandbox_backend
 from openswe.sandboxes.paths import resolve_checkout_dir, resolve_sandbox_work_dir
 
+_INLINE_DIFF_MAX_BYTES = 48_000
 _MAX_CHANGED_FILES = 200
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -50,14 +51,20 @@ async def fetch_review_diff(
 
     all_files = changed_files(materialized.diff_text)
     files = all_files[:_MAX_CHANGED_FILES]
-    return {
+    diff_bytes = len(materialized.diff_text.encode())
+    inline = diff_bytes <= _INLINE_DIFF_MAX_BYTES
+    result: dict[str, object] = {
         "success": True,
         "path": materialized.path,
-        "bytes": len(materialized.diff_text.encode()),
+        "bytes": diff_bytes,
         "files": files,
         "file_count": len(all_files),
         "files_truncated": len(all_files) > len(files),
         "base_sha": materialized.base_ref,
         "head_sha": materialized.head_ref,
         "cached": materialized.cached,
+        "inline": inline,
     }
+    if inline:
+        result["diff"] = materialized.diff_text
+    return result

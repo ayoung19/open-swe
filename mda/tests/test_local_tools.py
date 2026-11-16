@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
 import pytest
@@ -15,7 +15,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 from pydantic import BaseModel, JsonValue
-from rt import public_http
+from rt import local_tools, public_http
 from rt.backend import OpenSweBackend, Run, RunContext, reporting, subagent_of
 from rt.public_http import BlockedUrlError, request_public, truncated
 from rt.tools import STATE_KEY, operation_tool
@@ -324,3 +324,85 @@ async def test_a_large_response_goes_to_the_sandbox_mda_owns_or_the_backend_answ
     offloaded = "".join(json.loads(chunk)["text"] for chunk in chunks)
     assert json.loads(offloaded)["content"] == body
     assert len(offloaded) == answer["response_chars"]
+
+
+class TestFetchUrlContent:
+    @pytest.mark.parametrize(
+        "content_type", ["application/pdf", "image/png", "application/octet-stream", ""]
+    )
+    async def test_binary_content_returns_download_guidance(
+        self, monkeypatch: pytest.MonkeyPatch, content_type: str
+    ) -> None:
+        body = b"%PDF-1.7\n\xff\x00"
+        response = httpx2.Response(
+            200,
+            content=body,
+            headers={"Content-Type": content_type},
+            request=httpx2.Request("GET", "https://example.com/document"),
+        )
+        monkeypatch.setattr(local_tools, "request_public", AsyncMock(return_value=response))
+        result = await local_tools.fetch_url(MagicMock(), "https://example.com/start")
+        assert isinstance(result, dict)
+        assert result["content_type"] == content_type
+        assert result["content_length"] == len(body)
+        assert result["url"] == "https://example.com/document"
+        assert result["status_code"] == 200
+        error = result["error"]
+        assert isinstance(error, str)
+        assert "cannot read" in error
+        assert "execute" in error and "curl" in error
+        assert "sandbox" in error
+        assert "markdown_content" not in result
+
+    @pytest.mark.parametrize(
+        ("content_type", "expected"),
+        [
+            ("Text/HTML; charset=utf-8", "Robin"),
+            ("application/xhtml+xml", "Robin"),
+            ("text/plain", "<p>Robin</p>"),
+            ("application/json", "<p>Robin</p>"),
+            ("application/ld+json", "<p>Robin</p>"),
+        ],
+    )
+    async def test_readable_content_preserves_html_conversion_and_plain_text(
+        self, monkeypatch: pytest.MonkeyPatch, content_type: str, expected: str
+    ) -> None:
+        response = httpx2.Response(
+            200,
+            text="<p>Robin</p>",
+            headers={"Content-Type": content_type},
+            request=httpx2.Request("GET", "https://example.com/document"),
+        )
+        monkeypatch.setattr(local_tools, "request_public", AsyncMock(return_value=response))
+        result = await local_tools.fetch_url(MagicMock(), "https://example.com/start")
+        assert isinstance(result, dict)
+        content = result["markdown_content"]
+        assert isinstance(content, str)
+        assert content.strip() == expected
+        assert result["content_length"] == len(content)
+        assert result["url"] == "https://example.com/document"
+        assert result["status_code"] == 200
+
+    async def test_html_recursion_returns_conversion_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        response = httpx2.Response(
+            200,
+            text="<p>Robin</p>",
+            headers={"Content-Type": "text/html"},
+            request=httpx2.Request("GET", "https://example.com/document"),
+        )
+        monkeypatch.setattr(local_tools, "request_public", AsyncMock(return_value=response))
+        monkeypatch.setattr(
+            local_tools, "markdownify", MagicMock(side_effect=RecursionError("too deep"))
+        )
+        result = await local_tools.fetch_url(MagicMock(), "https://example.com/start")
+        assert isinstance(result, dict)
+        assert result["content_type"] == "text/html"
+        error = result["error"]
+        assert isinstance(error, str)
+        assert "recursion limit" in error
+        assert "text/html" in error
+        assert "curl" in error
+        assert result["url"] == "https://example.com/document"
+        assert result["status_code"] == 200

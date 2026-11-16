@@ -154,7 +154,41 @@ async def fetch_url(call: SkipValidation[_Call], /, url: str, timeout: int = 30)
         async with httpx2.AsyncClient(timeout=timeout, trust_env=False) as client:
             response = await request_public(client, "GET", url, headers={"User-Agent": _USER_AGENT})
             response.raise_for_status()
-            markdown = results.truncated_markdown(markdownify(response.text))
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type in {"text/html", "application/xhtml+xml"}:
+                try:
+                    markdown = markdownify(response.text)
+                except RecursionError as exc:
+                    logger.warning("HTML conversion exceeded recursion limit", exc_info=exc)
+                    return {
+                        "error": (
+                            f"fetch_url could not convert {content_type}: HTML nesting exceeded "
+                            "the recursion limit. Download it with execute using curl, then "
+                            "convert it in the sandbox."
+                        ),
+                        "content_type": content_type,
+                        "content_length": len(response.content),
+                        "url": str(response.url),
+                        "status_code": response.status_code,
+                    }
+            elif (
+                content_type.startswith("text/")
+                or content_type == "application/json"
+                or content_type.endswith("+json")
+            ):
+                markdown = response.text
+            else:
+                return {
+                    "error": (
+                        f"fetch_url cannot read {content_type or 'unknown content type'}. "
+                        "Download it with execute using curl, then convert it in the sandbox."
+                    ),
+                    "content_type": content_type,
+                    "content_length": len(response.content),
+                    "url": str(response.url),
+                    "status_code": response.status_code,
+                }
+            markdown = results.truncated_markdown(markdown)
         return {
             "url": str(response.url),
             "markdown_content": markdown,

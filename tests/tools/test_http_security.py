@@ -5,6 +5,7 @@ import sys
 import types
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlparse
 
 import httpx2
@@ -505,3 +506,91 @@ async def test_http_request_does_not_inline_oversized_response_when_write_fails(
     assert result["success"] is False
     assert "could not be saved" in result["content"]
     assert large_content not in str(result)
+
+
+class TestFetchUrlContent:
+    @pytest.mark.parametrize(
+        "content_type", ["application/pdf", "image/png", "application/octet-stream", ""]
+    )
+    async def test_binary_content_returns_download_guidance(
+        self, monkeypatch: pytest.MonkeyPatch, content_type: str
+    ) -> None:
+        body = b"%PDF-1.7\n\xff\x00"
+        response = httpx2.Response(
+            200,
+            content=body,
+            headers={"Content-Type": content_type},
+            request=httpx2.Request("GET", "https://example.com/document"),
+        )
+        monkeypatch.setattr(
+            fetch_url_tool, "request_with_safe_redirects", AsyncMock(return_value=response)
+        )
+        result = await fetch_url_tool.fetch_url("https://example.com/start")
+        assert isinstance(result, dict)
+        assert result["content_type"] == content_type
+        assert result["content_length"] == len(body)
+        assert result["url"] == "https://example.com/document"
+        assert result["status_code"] == 200
+        error = result["error"]
+        assert isinstance(error, str)
+        assert "cannot read" in error
+        assert "execute" in error and "curl" in error
+        assert "sandbox" in error
+        assert "markdown_content" not in result
+
+    @pytest.mark.parametrize(
+        ("content_type", "expected"),
+        [
+            ("Text/HTML; charset=utf-8", "Robin"),
+            ("application/xhtml+xml", "Robin"),
+            ("text/plain", "<p>Robin</p>"),
+            ("application/json", "<p>Robin</p>"),
+            ("application/ld+json", "<p>Robin</p>"),
+        ],
+    )
+    async def test_readable_content_preserves_html_conversion_and_plain_text(
+        self, monkeypatch: pytest.MonkeyPatch, content_type: str, expected: str
+    ) -> None:
+        response = httpx2.Response(
+            200,
+            text="<p>Robin</p>",
+            headers={"Content-Type": content_type},
+            request=httpx2.Request("GET", "https://example.com/document"),
+        )
+        monkeypatch.setattr(
+            fetch_url_tool, "request_with_safe_redirects", AsyncMock(return_value=response)
+        )
+        result = await fetch_url_tool.fetch_url("https://example.com/start")
+        assert isinstance(result, dict)
+        content = result["markdown_content"]
+        assert isinstance(content, str)
+        assert content.strip() == expected
+        assert result["content_length"] == len(content)
+        assert result["url"] == "https://example.com/document"
+        assert result["status_code"] == 200
+
+    async def test_html_recursion_returns_conversion_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        response = httpx2.Response(
+            200,
+            text="<p>Robin</p>",
+            headers={"Content-Type": "text/html"},
+            request=httpx2.Request("GET", "https://example.com/document"),
+        )
+        monkeypatch.setattr(
+            fetch_url_tool, "request_with_safe_redirects", AsyncMock(return_value=response)
+        )
+        monkeypatch.setattr(
+            fetch_url_tool, "markdownify", MagicMock(side_effect=RecursionError("too deep"))
+        )
+        result = await fetch_url_tool.fetch_url("https://example.com/start")
+        assert isinstance(result, dict)
+        assert result["content_type"] == "text/html"
+        error = result["error"]
+        assert isinstance(error, str)
+        assert "recursion limit" in error
+        assert "text/html" in error
+        assert "curl" in error
+        assert result["url"] == "https://example.com/document"
+        assert result["status_code"] == 200

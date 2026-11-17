@@ -7,21 +7,33 @@ upsert one labelled example into a single LangSmith dataset.
 Writes are best-effort and deterministic (one example id per
 ``finding_id`` + ``label_source``) so re-processing the same transition
 updates in place instead of duplicating.
+
+The root run of the review that published a finding also carries binary
+``finding_fixed`` feedback: 1 once a later commit fixes one of its findings,
+0 when none is fixed within ``FINDING_FIXED_WINDOW``.
 """
 
 import asyncio
 import logging
 import uuid
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
 
 from langsmith import AsyncClient as AsyncLangSmithClient
 from langsmith.utils import LangSmithNotFoundError
 
+from openswe import event_claims
 from openswe.config import ENV
+from openswe.github.pull_requests import ReviewLink
+from openswe.jobs.queue import Job
 from openswe.review.findings import Finding
 from openswe.run_config import RunConfig
 from openswe.utils import ttl_cache
-from openswe.utils.langsmith import async_langsmith_client, sync_langsmith_client
+from openswe.utils.langsmith import (
+    async_langsmith_client,
+    create_langsmith_feedback,
+    sync_langsmith_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +42,14 @@ _DATASET_ID_TTL_SECONDS = 3600
 
 TRUE_POSITIVE = "true_positive"
 FALSE_POSITIVE = "false_positive"
+
+FINDING_FIXED_KEY: Final = "finding_fixed"
+FINDING_FIXED_WINDOW: Final = timedelta(days=3)
+UNFIXED_SWEEP_JOB: Final = "finding_fixed_sweep"
+UNFIXED_SWEEP_SCHEDULE: Final = "23 * * * *"
+_UNFIXED_SWEEP_LOOKBACK: Final = timedelta(days=7)
+# Outlives the lookback past the window, so a scored review is never claimed again.
+_UNFIXED_SWEEP_CLAIM_TTL: Final = timedelta(days=5)
 
 _DIFF_HUNK_MAX_CHARS = 4000
 
@@ -266,9 +286,30 @@ async def emit_finding_status_outcome(
     )
     if mapping is None:
         return False
+    label, label_source = mapping
+    run_id = finding.get("github_review_run_id")
+    if label_source == "resolved_by_commit" and run_id:
+        finding_id = finding.get("id")
+        try:
+            await create_langsmith_feedback(
+                run_id,
+                FINDING_FIXED_KEY,
+                score=1.0,
+                comment=f"Finding {finding_id} was fixed by commit {head_sha}.",
+                source_info={
+                    "source": "finding_resolved_by_commit",
+                    "finding_id": finding_id,
+                    "head_sha": head_sha,
+                    "pr_url": cfg.pr_url or "",
+                },
+            )
+        except Exception:
+            logger.exception(
+                "Failed to record finding_fixed feedback",
+                extra={"finding_id": finding_id, "langsmith_run_id": run_id},
+            )
     if not cfg.repo_full_name:
         return False
-    label, label_source = mapping
     return await upsert_finding_outcome(
         finding,
         label=label,
@@ -280,3 +321,29 @@ async def emit_finding_status_outcome(
         head_sha=head_sha,
         thread_id=thread_id,
     )
+
+
+async def score_unfixed_reviews(_job: Job) -> None:
+    """The ``finding_fixed_sweep`` job: score 0 each review whose findings went unfixed in time."""
+    now = datetime.now(UTC)
+    run_ids = await ReviewLink.run_ids_with_findings(
+        published_after=now - _UNFIXED_SWEEP_LOOKBACK,
+        published_before=now - FINDING_FIXED_WINDOW,
+    )
+    settled = 0
+    for run_id in run_ids:
+        if not await event_claims.claim(UNFIXED_SWEEP_JOB, run_id, ttl=_UNFIXED_SWEEP_CLAIM_TTL):
+            continue
+        # Without overwrite, a review a fixing commit already scored 1 keeps that score.
+        if await create_langsmith_feedback(
+            run_id,
+            FINDING_FIXED_KEY,
+            score=0.0,
+            comment=f"No finding of this review was fixed by a commit within {FINDING_FIXED_WINDOW.days} days.",
+            source_info={"source": UNFIXED_SWEEP_JOB},
+            overwrite=False,
+        ):
+            settled += 1
+        else:
+            await event_claims.release(UNFIXED_SWEEP_JOB, run_id)
+    logger.info("Unfixed review sweep finished", extra={"reviews_settled": settled})

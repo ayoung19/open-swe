@@ -39,6 +39,7 @@ from sqlalchemy import (
     Index,
     Text,
     UniqueConstraint,
+    and_,
     desc,
     func,
     inspect,
@@ -56,7 +57,7 @@ from openswe.database.orm import NOW, Base
 from openswe.github.comments import PrState, derive_pr_state
 from openswe.github.pull_request_status import pull_request_identity
 from openswe.github.repositories import Repository
-from openswe.review.findings import REVIEWER_THREAD_KIND
+from openswe.review.findings import REVIEWER_THREAD_KIND, FindingRow
 from openswe.users.models import User, UserIdentity
 from openswe.utils.json_types import JsonObject, thread_metadata
 from openswe.utils.search import FuzzySearch
@@ -114,6 +115,30 @@ class ReviewLink(Base):
     head_sha: Mapped[str] = mapped_column(server_default="", default="")
     finding_count: Mapped[int | None] = mapped_column(default=None)
     published_at: Mapped[datetime | None] = mapped_column(server_default=NOW, init=False)
+
+    @classmethod
+    async def run_ids_with_findings(
+        cls, *, published_after: datetime, published_before: datetime
+    ) -> list[str]:
+        """The runs whose reviews published in ``(published_after, published_before]`` posted findings."""
+        async with postgres.session() as session:
+            run_ids = await session.scalars(
+                select(FindingRow.github_review_run_id)
+                .join(
+                    cls,
+                    and_(
+                        cls.pull_request_id == FindingRow.pull_request_id,
+                        cls.github_review_id == FindingRow.github_review_id,
+                    ),
+                )
+                .where(
+                    FindingRow.github_review_run_id.is_not(None),
+                    cls.published_at > published_after,
+                    cls.published_at <= published_before,
+                )
+                .distinct()
+            )
+        return [run_id for run_id in run_ids if run_id]
 
     def same_as(self, other: ReviewLink) -> bool:
         if self.github_review_id is not None:

@@ -11,7 +11,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from langsmith import AsyncClient as AsyncLangSmithClient
 from langsmith import Client as LangSmithClient
-from langsmith.utils import LangSmithNotFoundError, get_host_url
+from langsmith.utils import LangSmithConflictError, LangSmithNotFoundError, get_host_url
 
 from openswe.config import ENV
 from openswe.utils.tracing import tracing_project
@@ -589,8 +589,9 @@ async def create_langsmith_feedback(
     score: float,
     comment: str | None = None,
     source_info: dict[str, Any] | None = None,
+    overwrite: bool = True,
 ) -> bool:
-    """Create or update deterministic feedback on all configured LangSmith tenants."""
+    """Create deterministic feedback on all configured tenants, updating it only if ``overwrite``."""
     configs = _build_langsmith_feedback_clients()
     if not configs:
         logger.warning("No LangSmith API key configured, skipping feedback")
@@ -611,8 +612,14 @@ async def create_langsmith_feedback(
             )
             any_success = True
             continue
+        except LangSmithConflictError:
+            if not overwrite:
+                any_success = True
+                continue
         except Exception:  # noqa: BLE001 - feedback already exists; update in place
-            pass
+            if not overwrite:
+                logger.exception("Failed to create LangSmith feedback for run %s", run_id)
+                continue
         try:
             await _update_feedback(api_key, api_url, feedback_id, score=score, comment=comment)
             any_success = True

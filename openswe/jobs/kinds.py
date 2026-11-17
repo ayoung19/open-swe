@@ -72,6 +72,11 @@ from openswe.threads.stalls import fail_stalled_runs
 from openswe.threads.status import RECONCILE_JOB as THREAD_STATUS_RECONCILE
 from openswe.threads.status import RECONCILE_SCHEDULE, reconcile_busy_threads
 from openswe.tools.schedule_thread_wakeup import WAKE_THREAD_JOB, run_thread_wakeup
+from openswe.utils.reviewer_outcomes import (
+    UNFIXED_SWEEP_JOB,
+    UNFIXED_SWEEP_SCHEDULE,
+    score_unfixed_reviews,
+)
 from openswe.webhooks.event_subscriptions import EventSubscription
 from openswe.workspaces.refresh import REFRESH_TASK as WORKSPACE_REFRESH
 from openswe.workspaces.refresh import run_workspace_refresh_tick
@@ -246,6 +251,7 @@ async def _tool_sets_purge(_job: Job) -> None:
 
 
 WORKER.register(EVENT_CLAIM_PURGE)(event_claims.purge_lapsed)
+WORKER.register(UNFIXED_SWEEP_JOB)(score_unfixed_reviews)
 
 
 @WORKER.register(ATTACHMENT_SWEEP_JOB)
@@ -300,6 +306,9 @@ async def start_jobs() -> None:
         ),
         lambda: queue.schedule(
             ATTACHMENT_SWEEP_JOB, cron=ATTACHMENT_SWEEP_SCHEDULE, key=ATTACHMENT_SWEEP_JOB
+        ),
+        lambda: queue.schedule(
+            UNFIXED_SWEEP_JOB, cron=UNFIXED_SWEEP_SCHEDULE, key=UNFIXED_SWEEP_JOB
         ),
     ]
     for step in steps:

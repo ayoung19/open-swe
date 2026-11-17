@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from langsmith.utils import LangSmithError
+from langsmith.utils import LangSmithConflictError, LangSmithError
 
 from openswe.utils import langsmith as ls_utils
 
@@ -104,6 +104,30 @@ async def test_create_thread_feedback_posts_thread_scope(
             },
         )
     ]
+
+
+async def test_feedback_without_overwrite_keeps_an_existing_score(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    updates: list[float] = []
+
+    class _FakeClient:
+        async def create_feedback(self, **kwargs: object) -> None:
+            raise LangSmithConflictError("Conflict for /feedback")
+
+    async def update(*args: object, score: float, comment: str | None) -> None:
+        updates.append(score)
+
+    monkeypatch.setattr(ls_utils, "_build_langsmith_feedback_clients", lambda: (("k", "u"),))
+    monkeypatch.setattr(ls_utils, "async_langsmith_client", lambda *args: _FakeClient())
+    monkeypatch.setattr(ls_utils, "_update_feedback", update)
+
+    assert await ls_utils.create_langsmith_feedback(
+        "run-1", "finding_fixed", score=0.0, overwrite=False
+    )
+    assert updates == []
+    assert await ls_utils.create_langsmith_feedback("run-1", "finding_fixed", score=1.0)
+    assert updates == [1.0]
 
 
 async def test_cached_ids_belong_to_the_credentials_that_produced_them(

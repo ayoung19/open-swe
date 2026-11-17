@@ -1,10 +1,20 @@
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
-from openswe.review.findings import Finding
+import pytest
+from sqlalchemy import update
+
+from openswe.database import postgres
+from openswe.github.pull_requests import PullRequest, ReviewLink
+from openswe.review.findings import Finding, new_finding, replace_findings
+from openswe.run_config import Repo, RunConfig
 from openswe.utils import reviewer_outcomes
 from openswe.utils.reviewer_outcomes import (
     FALSE_POSITIVE,
     TRUE_POSITIVE,
+    emit_finding_status_outcome,
+    score_unfixed_reviews,
     upsert_finding_outcome,
 )
 
@@ -112,3 +122,116 @@ async def test_upsert_finding_outcome_updates_on_conflict(monkeypatch) -> None: 
     assert ok
     assert not fake.created
     assert len(fake.updated) == 1
+
+
+def _cfg() -> RunConfig:
+    return RunConfig(
+        repo=Repo(owner="o", name="r"),
+        pr_number=7,
+        pr_url="https://github.com/o/r/pull/7",
+        base_sha="aaa",
+        head_sha="bbb",
+    )
+
+
+async def test_fixing_commit_scores_the_publishing_review_run(monkeypatch) -> None:  # noqa: ANN001
+    fake = _FakeClient()
+    _patch_client(monkeypatch, fake)
+    feedback = AsyncMock(return_value=True)
+    monkeypatch.setattr(reviewer_outcomes, "create_langsmith_feedback", feedback)
+
+    assert await emit_finding_status_outcome(_finding(), "resolved", cfg=_cfg())
+
+    feedback.assert_awaited_once_with(
+        "run_1",
+        "finding_fixed",
+        score=1.0,
+        comment="Finding f_abc was fixed by commit bbb.",
+        source_info={
+            "source": "finding_resolved_by_commit",
+            "finding_id": "f_abc",
+            "head_sha": "bbb",
+            "pr_url": "https://github.com/o/r/pull/7",
+        },
+    )
+    assert fake.created[0]["outputs"]["label_source"] == "resolved_by_commit"
+
+
+async def test_feedback_failure_still_records_the_outcome(monkeypatch) -> None:  # noqa: ANN001
+    fake = _FakeClient()
+    _patch_client(monkeypatch, fake)
+    monkeypatch.setattr(
+        reviewer_outcomes,
+        "create_langsmith_feedback",
+        AsyncMock(side_effect=RuntimeError("LangSmith down")),
+    )
+
+    assert await emit_finding_status_outcome(_finding(), "resolved", cfg=_cfg())
+    assert len(fake.created) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "overrides"),
+    [
+        ("resolved", {"first_seen_sha": "bbb"}),
+        ("dismissed", {}),
+        ("resolved", {"github_review_run_id": None}),
+    ],
+)
+async def test_only_a_fixing_commit_on_a_published_review_scores_it(
+    monkeypatch,  # noqa: ANN001
+    status: str,
+    overrides: dict[str, Any],
+) -> None:
+    _patch_client(monkeypatch, _FakeClient())
+    feedback = AsyncMock(return_value=True)
+    monkeypatch.setattr(reviewer_outcomes, "create_langsmith_feedback", feedback)
+
+    await emit_finding_status_outcome({**_finding(), **overrides}, status, cfg=_cfg())
+
+    feedback.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("registry_db")
+async def test_sweep_scores_unfixed_reviews_once_their_window_has_passed(monkeypatch) -> None:  # noqa: ANN001
+    def published(finding_id: str, review_id: int, run_id: str) -> Finding:
+        finding = new_finding(
+            severity="high",
+            category="correctness",
+            file="app.py",
+            start_line=1,
+            end_line=1,
+            description=finding_id,
+            sha="aaa",
+            finding_id=finding_id,
+        )
+        finding["github_review_id"] = review_id
+        finding["github_review_run_id"] = run_id
+        return finding
+
+    client = AsyncMock()
+    client.threads.get.return_value = {"metadata": {"pr": {"owner": "o", "name": "r", "number": 7}}}
+    with patch("openswe.review.findings.get_client", return_value=client):
+        await replace_findings(
+            "rev", [published("f_old", 11, "run-old"), published("f_new", 12, "run-new")]
+        )
+    pr = PullRequest(owner="o", repo="r", number=7)
+    await pr.link_review(reviewer_thread_id="rev", github_review_id=11, finding_count=1)
+    await pr.link_review(reviewer_thread_id="rev", github_review_id=12, finding_count=1)
+    await pr.link_review(reviewer_thread_id="rev", github_review_id=13, finding_count=0)
+    async with postgres.session() as session:
+        await session.execute(
+            update(ReviewLink)
+            .where(ReviewLink.github_review_id.in_([11, 13]))
+            .values(published_at=datetime.now(UTC) - timedelta(days=4))
+        )
+    feedback = AsyncMock(return_value=True)
+    monkeypatch.setattr(reviewer_outcomes, "create_langsmith_feedback", feedback)
+
+    await score_unfixed_reviews(cast(Any, None))
+    await score_unfixed_reviews(cast(Any, None))
+
+    feedback.assert_awaited_once()
+    assert feedback.await_args.args == ("run-old", "finding_fixed")
+    assert feedback.await_args.kwargs["score"] == 0.0
+    assert feedback.await_args.kwargs["overwrite"] is False

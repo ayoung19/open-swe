@@ -16,9 +16,12 @@ import httpx2
 import pytest
 from deepagents.backends import StateBackend
 from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
-from deepagents.middleware.summarization import DEEPAGENTS_DEFAULT_SUMMARY_PROMPT
+from deepagents.middleware.summarization import (
+    DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+    SummarizationState,
+)
 from langchain.agents.middleware import AgentMiddleware
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langchain.agents.middleware.types import AgentState, ModelRequest, ModelResponse
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
@@ -33,10 +36,12 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, tool
 from langchain_quickjs._repl import EvalOutcome, _Registry, _ThreadREPL
+from langchain_quickjs.middleware import REPLState
 from langgraph.config import get_config
 from langgraph.errors import NodeCancelledError
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt.tool_node import ToolRuntime
+from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
 from langgraph_sdk.auth.types import AuthContext, BaseUser, ThreadsCreate, ThreadsRead
 from langgraph_sdk.runtime import _ExecutionRuntime, _ReadRuntime
@@ -64,9 +69,10 @@ from pydantic import BaseModel, JsonValue
 from rt import backend as rt_backend
 from rt import search_tools
 from rt.backend import Run, current_run
+from rt.loop import visible_messages
 from rt.managed_sandbox import PROXY_WRITE_BACKOFF_SECONDS, definition, opened_sandbox
 from rt.outbox import Outbox
-from rt.run_tools import ModelHandler, RunCodeInterpreter
+from rt.run_tools import ModelHandler, RunCodeInterpreter, RunToolsets
 from rt.sandbox_setup import SandboxUnavailableError
 from runtime_api.catalog import (
     Catalog,
@@ -82,6 +88,7 @@ from runtime_api.connections import ConnectionRef
 from runtime_api.endpoint import Endpoint
 from runtime_api.loop import SANDBOX_UNREACHABLE
 from runtime_api.operations import RunRequest
+from runtime_api.provenance import Provenance
 from runtime_api.reports import Reports
 from runtime_api.tool_search import KeptTools, ResolvedTool, ToolSpecs
 
@@ -1376,6 +1383,98 @@ async def test_code_tools_list_each_runs_schema_in_a_message_not_the_system_prom
     assert "first_parameter" in prompts[0] and "second_parameter" not in prompts[0]
     assert "second_parameter" in prompts[1] and "first_parameter" not in prompts[1]
     assert systems[0] == systems[1]
+
+
+class TestCodeToolsListing:
+    @pytest.mark.parametrize("provenance", [False, True])
+    @pytest.mark.parametrize("matching", [False, True])
+    @pytest.mark.parametrize("summarized", [False, True])
+    async def test_existing_listing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provenance: bool,
+        matching: bool,
+        summarized: bool,
+    ) -> None:
+        toolsets = MagicMock(spec=RunToolsets)
+        toolsets.ready = AsyncMock()
+        interpreter = RunCodeInterpreter(toolsets, listed_in_messages=True)
+        listing = '<dynamic-context kind="run" id="code-tools">Current tools</dynamic-context>'
+        monkeypatch.setattr(interpreter, "_listing", lambda: listing)
+        message = HumanMessage(
+            content=[{"type": "text", "text": listing if matching else "Other tools"}],
+            id="run-guidance:existing",
+            additional_kwargs=Provenance(kind="context", sender="run:code-tools").stamp()
+            if provenance
+            else {},
+        )
+        state: dict[str, object] = {"messages": [message]}
+        if summarized:
+            state["_summarization_event"] = {"cutoff_index": 1}
+        update = await interpreter.abefore_model(cast(REPLState, state), Runtime())
+        if matching and not summarized:
+            assert update is None
+        else:
+            assert update is not None
+            assert [item.text for item in cast(list[BaseMessage], update["messages"])] == [listing]
+
+    async def test_before_model_restores_only_the_interpreters_current_listing(
+        self, monkeypatch: pytest.MonkeyPatch, backend_calls: BackendCalls
+    ) -> None:
+        inputs: list[list[BaseMessage]] = []
+
+        async def generate(
+            model: GenericFakeChatModel, messages: list[BaseMessage], **kwargs: object
+        ) -> ChatResult:
+            inputs.append(messages)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+        monkeypatch.setattr(GenericFakeChatModel, "_agenerate", generate)
+        monkeypatch.setattr(agent, "_DEFAULT_MODEL", _calling())
+
+        class SummarizedHistory(AgentMiddleware):
+            state_schema = SummarizationState
+
+            async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict[str, object]:
+                return {
+                    "_summarization_event": {
+                        "cutoff_index": 2,
+                        "summary_message": HumanMessage(content="Earlier work"),
+                        "file_path": None,
+                    }
+                }
+
+            async def awrap_model_call(
+                self, request: ModelRequest, handler: ModelHandler
+            ) -> ModelResponse:
+                return await handler(request.override(messages=visible_messages(request.state)))
+
+        parts = agent._parts("agent")
+        patched = replace(parts, middleware=[SummarizedHistory(), *parts.middleware])
+        patched = replace(patched, worker_middleware=patched.middleware)
+        monkeypatch.setattr(agent, "_parts", lambda graph: patched)
+        catalog = _catalog("lookup", "grant").model_copy(update={"code_only": ["lookup"]})
+        await _run(
+            InMemoryStore(),
+            "guidance",
+            _context("agent", "guidance", catalog),
+            messages=[
+                ("user", '<dynamic-context kind="run" id="code-tools">Old tools</dynamic-context>'),
+                ("user", '<dynamic-context kind="run" id="source">Dashboard</dynamic-context>'),
+                ("user", "Continue"),
+            ],
+        )
+        assert inputs
+        for messages in inputs:
+            listings = [
+                message
+                for message in messages
+                if isinstance(message, HumanMessage) and 'id="code-tools"' in message.text
+            ]
+            assert len(listings) == 1
+            assert "lookup" in listings[0].text
+            assert "Old tools" not in listings[0].text
+            assert any('id="source"' in message.text for message in messages)
 
 
 async def test_sync_subagent_uses_its_runs_prompt_model_and_tools(

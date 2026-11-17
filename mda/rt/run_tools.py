@@ -40,7 +40,7 @@ from runtime_api.provenance import Provenance
 
 from rt.backend import BackendCallError, OpenSweBackend, Run, RunLocal, current_run, harness_message
 from rt.file_tools import FileToolsMiddleware
-from rt.loop import latest_with_id, visible_messages
+from rt.loop import content_text, visible_messages
 from rt.mcp import McpTools
 from rt.models import build_model
 from rt.search_tools import resolve_tool, search_tools_tool
@@ -434,7 +434,9 @@ class RunCodeInterpreter(CodeInterpreterMiddleware):
         if not self._listed_in_messages or not await self._runs_code():
             return None
         listing = self._listing()
-        if not listing or listing == latest_with_id(visible_messages(state), _CODE_TOOLS):
+        if not listing or any(
+            content_text(message.content) == listing for message in visible_messages(state)
+        ):
             return None
         message = harness_message(
             listing,

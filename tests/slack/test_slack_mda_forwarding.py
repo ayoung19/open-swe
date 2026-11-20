@@ -1,6 +1,7 @@
 """``/webhooks/slack`` hands MDA's conversations to MDA's Slack channel, and only those;
 the channel API answers what MDA's Slack channel asks about them."""
 
+import asyncio
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -30,12 +31,13 @@ from openswe.slack import ask as slack_ask
 from openswe.slack import channel as slack_channel
 from openswe.slack import events as slack_events
 from openswe.slack import failures as slack_failures
-from openswe.slack import forks, mda_forwarding
+from openswe.slack import forks, mda_forwarding, solo_threads
 from openswe.slack import routes as slack_routes
 from openswe.slack import webhook as slack_service
 from openswe.slack.allowed_bots import AllowedSlackBot
 from openswe.slack.dm import CONCIERGE_TS
 from openswe.slack.payloads import SlackChannelContext
+from openswe.slack.records import SlackThread
 from openswe.slack.request import SlackRequest
 from openswe.webhooks import common as webhook_common
 from tests.mda_helpers import mda_starts, stub_mda_runtime
@@ -709,6 +711,74 @@ async def test_an_untagged_reply_the_agent_answers_is_a_solo_followup(
 
     assert answered.json()["solo_followup"] is True
     facts["track"].assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["unbound", "mention", "kitchen", "dm", "code", "solo", "bot"])
+async def test_untagged_unbound_replies_record_why_no_run_starts(
+    monkeypatch: pytest.MonkeyPatch,
+    facts: dict[str, AsyncMock | Mock],
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+) -> None:
+    caplog.set_level("INFO", logger="openswe.slack.channel")
+    facts["kitchen"].return_value = route == "kitchen"
+    facts["code_channel"].return_value = route == "code"
+    facts["solo"].return_value = route == "solo"
+    if route == "unbound":
+        monkeypatch.setattr(
+            slack_channel, "allow_solo_thread_followup", solo_threads.allow_solo_thread_followup
+        )
+        monkeypatch.setattr(
+            SlackThread,
+            "find",
+            AsyncMock(
+                return_value=SlackThread(
+                    channel_id="C1", thread_ts="1.0", solo_user_id="U1", solo_last_seen=1.0
+                )
+            ),
+        )
+        monkeypatch.setattr(SlackThread, "block_solo", AsyncMock())
+        monkeypatch.setattr(
+            solo_threads, "slack_thread_mutation_lock", Mock(return_value=asyncio.Lock())
+        )
+        slack = AsyncMock()
+        slack.conversations_replies.return_value = {
+            "messages": [
+                {"ts": "1.0", "user": "U1", "text": "question"},
+                {"ts": "1.1", "user": "U2", "text": "another participant"},
+            ]
+        }
+        client = AsyncMock()
+        client.__aenter__.return_value = slack
+        monkeypatch.setattr(solo_threads.SlackClient, "bot", Mock(return_value=client))
+    prepare = AsyncMock()
+    monkeypatch.setattr(slack_service, "prepare_slack_channel_run", prepare)
+
+    answered = await _facts(
+        _api(monkeypatch),
+        text="and the tests",
+        explicit_mention=route == "mention",
+        thread_ts="1.0",
+        channel_id="D1" if route == "dm" else "C1",
+        channel_type="im" if route == "dm" else "channel",
+        reply_thread_ts="1.0",
+        bot_id="B1" if route == "bot" else "",
+    )
+
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["solo_followup"] is (route == "solo")
+    assert answered.json()["kitchen_channel"] is (route == "kitchen")
+    assert answered.json()["dm"] is (route == "dm")
+    assert answered.json()["code_channel"] is (route == "code")
+    records = [r for r in caplog.records if hasattr(r, "no_run_reason")]
+    if route == "unbound":
+        [record] = records
+        assert record.no_run_reason == "untagged_unbound_channel"
+        assert record.slack_channel_id == "C1"
+        assert record.slack_message_ts == "1.2"
+    else:
+        assert records == []
+    prepare.assert_not_awaited()
 
 
 async def test_a_kitchen_channels_message_is_one(

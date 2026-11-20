@@ -151,6 +151,16 @@ async def slack_message_facts(
                 user_id=message.user_id,
                 explicit_mention=False,
             )
+    if (
+        message.user_id
+        and not (dm or code_channel or message.bot_id or message.explicit_mention)
+        and not (kitchen or solo_followup)
+    ):
+        _no_run(
+            "untagged_unbound_channel",
+            slack_channel_id=message.channel_id,
+            slack_message_ts=message.message_ts,
+        )
     return SlackMessageFacts(
         dm=dm,
         code_channel=code_channel,

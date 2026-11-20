@@ -186,16 +186,27 @@ async def test_idle_thread_accepts_followups_until_second_human_joins(harness: _
         {"messages": [{"ts": "1000.0", "user": "U1"}], "response_metadata": {"next_cursor": "0"}},
     ],
 )
-async def test_incomplete_history_never_arms(harness: _Harness, page: JsonObject) -> None:
+async def test_incomplete_history_never_arms(
+    harness: _Harness, page: JsonObject, caplog: pytest.LogCaptureFixture
+) -> None:
     harness.pages = [page]
     assert (await harness.send("<@BOT> help"))["status"] == "accepted"
     assert (await harness.send("continue"))["status"] == "ignored"
+    [record] = [r for r in caplog.records if r.message == "Slack solo-thread history is incomplete"]
+    assert record.levelname == "WARNING"
+    assert record.slack_channel_id == "C1"
 
 
 async def test_slack_failure_preserves_mentions_but_fails_closed_for_followups(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     await harness.send("<@BOT> help")
     monkeypatch.setattr(harness, "conversations_replies", AsyncMock(side_effect=TimeoutError))
     assert (await harness.send("continue"))["status"] == "ignored"
     assert (await harness.send("<@BOT> continue"))["status"] == "accepted"
+
+    records = [
+        r for r in caplog.records if r.message == "Could not verify Slack solo-thread routing"
+    ]
+    assert records
+    assert all(r.levelname == "WARNING" and r.slack_channel_id == "C1" for r in records)

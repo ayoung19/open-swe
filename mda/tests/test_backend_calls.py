@@ -37,12 +37,14 @@ from langchain_core.messages import (
 )
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableConfig, RunnableLambda
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 from langchain_core.tracers.langchain import LangChainTracer
 from langchain_core.tracers.run_collector import RunCollectorCallbackHandler
+from langchain_quickjs.middleware import REPLState
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphInterrupt
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.runtime import Runtime
 from langgraph_sdk.errors import (
     APIStatusError,
     InternalServerError,
@@ -78,6 +80,7 @@ from rt.managed_sandbox import declared_sandbox
 from rt.middleware import BackendRunMiddleware, RunState, RuntimeToolsMiddleware, turn_trace
 from rt.model_calls import MODEL_OUTAGE_MESSAGE, model_call_guards
 from rt.run_prompt import RunPromptMiddleware, ThreadPromptMiddleware
+from rt.run_tools import RunCodeInterpreter, RunToolsets, RunToolsMiddleware
 from rt.tools import STATE_KEY, operation_tool
 from rt.tracing import TurnTrace
 from runtime_api.catalog import (
@@ -116,6 +119,7 @@ from runtime_api.operations import (
     ShellVerdict,
 )
 from runtime_api.reports import REPORTS, Reports, ReportsTaken
+from runtime_api.tool_search import ToolSpecs
 from runtime_api.workers import LAUNCH_WORKER
 
 
@@ -2192,13 +2196,18 @@ async def test_a_worker_launch_mda_failed_to_start_is_made_again_while_it_may_pa
         assert "worker_launched" not in [hook for hook, _ in calls]
 
 
+@pytest.mark.parametrize("names_only", [False, True])
 async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
     monkeypatch: pytest.MonkeyPatch,
+    names_only: bool,
 ) -> None:
     monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
     monkeypatch.setattr("rt.middleware.run_id", lambda: "worker-run")
+    monkeypatch.setattr("rt.run_tools.on_run_exit", lambda callback: None)
     request = httpx2.Request("POST", "https://backend.invalid")
     seen: list[tuple[str, str]] = []
+    spec = ToolSpec(name="lookup", description="Look up.", parameters={}, grant="worker-grant")
+    catalog = Catalog(operations=[spec], excluded=["slack_reply"])
 
     async def post(
         url: str, *, headers: dict[str, str], json: dict[str, object], **kwargs: object
@@ -2213,10 +2222,20 @@ async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
             }
             adopted = {
                 "run_token": "worker-token",
-                "catalog": {"excluded": ["slack_reply"]},
+                "catalog": (catalog.names_only() if names_only else catalog).model_dump(
+                    mode="json"
+                ),
                 "invocation_id": "worker-invocation",
             }
             return httpx2.Response(200, request=request, json=adopted)
+        if hook == "tool_specs":
+            assert json["names"] == ["lookup"]
+            return httpx2.Response(
+                200, request=request, json=ToolSpecs(tools=[spec]).model_dump(mode="json")
+            )
+        if hook == "operation":
+            assert json["grant"] == "worker-grant"
+            return httpx2.Response(200, request=request, json={"content": "found"})
         if hook == REPORTS.name:
             taken = ReportsTaken(replies=[{} for _ in Reports.model_validate(json).items])
             return httpx2.Response(200, request=request, json=taken.model_dump(mode="json"))
@@ -2226,23 +2245,112 @@ async def test_a_launched_worker_adopts_its_own_run_token_before_anything_runs(
     client.post = AsyncMock(side_effect=post)
     monkeypatch.setattr("rt.backend.httpx2.AsyncClient", lambda **kwargs: client)
     backend = _run_backend(None, worker_grant="worker-grant")
+    monkeypatch.setattr(GenericFakeChatModel, "bind_tools", lambda self, *args, **kwargs: self)
+    toolsets = RunToolsets(backend, FileToolsMiddleware(backend, 300, remote_files=MagicMock()))
     graph = create_agent(
-        model=FakeListChatModel(responses=["done"]),
-        middleware=[BackendRunMiddleware(backend)],
+        model=GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="", tool_calls=[ToolCall(name="lookup", args={}, id="lookup")]
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+        ),
+        middleware=cast(
+            "list[AgentMiddleware]",
+            [
+                BackendRunMiddleware(backend),
+                RunToolsMiddleware(toolsets),
+                RunCodeInterpreter(toolsets),
+            ],
+        ),
     )
 
-    await graph.ainvoke(
+    result = await graph.ainvoke(
         {"messages": [("user", "Fix login")]}, {"configurable": {"thread_id": "worker-thread"}}
     )
 
     assert seen[0] == ("adopt", "Bearer worker-grant")
     # Its own catalog came with its run token: it is never asked for again.
-    assert seen[1][0] == "prepare"
+    assert seen[1][0] == ("tool_specs" if names_only else "prepare")
+    assert [hook for hook, _ in seen].count("tool_specs") == int(names_only)
+    assert any(
+        isinstance(message, ToolMessage) and message.content == "found"
+        for message in result["messages"]
+    )
     assert "catalog" not in [hook for hook, _ in seen]
     assert backend.adopted is not None and backend.adopted.excluded == ["slack_reply"]
     assert all(bearer == "Bearer worker-token" for _, bearer in seen[1:])
     # Its replies are stamped with its own invocation, which its usage counts them by.
     assert backend.invocation_id == "worker-invocation"
+
+
+@pytest.mark.parametrize("after_agent_first", [False, True])
+async def test_a_resumed_workers_adopted_catalog_loads_before_tools_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch, after_agent_first: bool
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    monkeypatch.setattr("rt.run_tools.run_id", lambda: "worker-run")
+    monkeypatch.setattr("rt.tools.run_id", lambda: "worker-run")
+    monkeypatch.setattr("rt.run_tools.on_run_exit", lambda callback: None)
+    spec = ToolSpec(name="lookup", description="Look up.", parameters={}, grant="worker-grant")
+    backend = _run_backend(catalog=Catalog(tool_names=["coordinator_tool"]))
+    backend.run.adopted = Catalog(operations=[spec]).names_only()
+
+    async def answer(name: str, body: dict[str, JsonValue]) -> BaseModel:
+        if name == "tool_specs":
+            assert body["names"] == ["lookup"]
+            return ToolSpecs(tools=[spec])
+        assert name == "operation"
+        return OperationResult(content="found")
+
+    _answering(monkeypatch, backend, answer)
+    toolsets = RunToolsets(backend, FileToolsMiddleware(backend, 300, remote_files=MagicMock()))
+    interpreter = RunCodeInterpreter(toolsets)
+    state: REPLState = {"messages": [], "_quickjs_slot_id": "worker-run"}
+    runtime = ToolRuntime(
+        state=dict(state),
+        context=None,
+        config={},
+        stream_writer=lambda event: None,
+        tool_call_id="lookup",
+        store=None,
+    )
+    request = ToolCallRequest(
+        tool_call={"name": "lookup", "args": {}, "id": "lookup", "type": "tool_call"},
+        tool=None,
+        state=state,
+        runtime=runtime,
+    )
+
+    async def execute(request: ToolCallRequest) -> ToolMessage:
+        assert isinstance(request.tool, StructuredTool) and request.tool.coroutine is not None
+        result = await request.tool.coroutine(runtime=runtime)
+        assert isinstance(result, ToolMessage)
+        return result
+
+    if after_agent_first:
+        assert await interpreter.aafter_agent(state, Runtime()) is None
+    result = await RunToolsMiddleware(toolsets).awrap_tool_call(request, execute)
+    assert isinstance(result, ToolMessage) and result.content == "found"
+    assert await interpreter.aafter_agent(state, Runtime()) is None
+    assert backend.run.planned.needs_tool_specs
+
+
+async def test_a_worker_without_its_own_token_does_not_load_tool_specs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPEN_SWE_BACKEND_URL", "https://backend.invalid")
+    backend = _run_backend(
+        None, worker_grant="worker-grant", catalog=Catalog(tool_names=["lookup"])
+    )
+    post = AsyncMock(side_effect=AssertionError("A worker grant cannot read tool specs"))
+    monkeypatch.setattr(backend, "post", post)
+    await backend.run.load_tool_specs("worker-run")
+    assert backend.run.catalog.needs_tool_specs
+    post.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

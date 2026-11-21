@@ -289,16 +289,17 @@ class Run:
         return self._token is None and self._worker_grant is not None
 
     async def load_tool_specs(self, run_id: str | None) -> None:
-        """Read the specs of the tools its catalog names, once: its context names them only.
-
-        A worker that has yet to adopt reads none; its own catalog comes with its run token.
-        """
-        planned = self.planned
-        if not planned.needs_tool_specs or self._token is None:
+        """Read the active catalog's tool specs once the run has its own token."""
+        catalog = self.catalog
+        if not catalog.needs_tool_specs or self._token is None:
             return
-        names = ToolNames(run_id=run_id, names=planned.tool_names)
+        names = ToolNames(run_id=run_id, names=catalog.tool_names)
         listed = await call(self.backend, TOOL_SPECS, names)
-        self._planned = planned.model_copy(update={"operations": listed.tools})
+        loaded = catalog.model_copy(update={"operations": listed.tools})
+        if self.adopted is not None:
+            self.adopted = loaded
+        else:
+            self._planned = loaded
 
     @property
     def planned(self) -> Catalog:
@@ -330,6 +331,7 @@ class Run:
         self.adopted = self._kind.applied(adopted.catalog)
         # Resolved under the coordinator's grants.
         self.backend_tools.clear()
+        await self.load_tool_specs(run_id)
 
     def grant(self, name: str) -> str | None:
         """The grant to call operation ``name`` with: an adopted worker's own, not its coordinator's."""

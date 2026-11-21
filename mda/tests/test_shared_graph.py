@@ -84,6 +84,7 @@ from runtime_api.loop import SANDBOX_UNREACHABLE
 from runtime_api.operations import RunRequest
 from runtime_api.reports import Reports
 from runtime_api.tool_search import KeptTools, ResolvedTool, ToolSpecs
+from stagehand.rpc_client import _JSONRPCError
 
 _WORKERS = {"general-purpose": "open-swe--general-purpose"}
 # The backend's own rule on a sandbox whose proxy config MDA writes.
@@ -1628,6 +1629,54 @@ async def test_only_the_coding_agent_browses_and_never_hands_the_browser_over(
     assert instructed == {"agent": True, "reviewer": False}
     browser = mda_browser._browser_name("thread:browsed")
     assert browsers == [(browser, False), (browser, True)]
+
+
+@pytest.mark.parametrize("recover", [True, False])
+async def test_browser_initialization_failure_discards_client_without_replaying_actions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recover: bool
+) -> None:
+    middleware = mda_browser.BrowserMiddleware()
+    runtime = MagicMock(state={}, backend=None)
+    key = "thread:initialization-recovery"
+    monkeypatch.setattr(middleware, "_where", lambda runtime: (key, "mda"))
+    stagehand = MagicMock(close=AsyncMock(), _rpc_client=None)
+    stale = mda_browser._Session("mda", stagehand, MagicMock(), str(tmp_path / "old"), "browser")
+    fresh = mda_browser._Session(
+        "mda",
+        MagicMock(close=AsyncMock(), _rpc_client=None),
+        MagicMock(),
+        str(tmp_path / "new"),
+        "browser",
+    )
+    reconnect = AsyncMock(return_value=fresh)
+    if not recover:
+        reconnect.side_effect = RuntimeError("extension reload denied")
+    monkeypatch.setattr(mda_browser, "_open", reconnect)
+    monkeypatch.setattr(mda_browser, "_invalidate_browser", AsyncMock())
+    mda_browser._SESSIONS[key] = stale
+    action = AsyncMock(
+        side_effect=mda_browser.RPCError(
+            _JSONRPCError(code=-32603, message="Stagehand already initialized")
+        )
+    )
+    screenshot = AsyncMock(return_value=b"screenshot")
+    try:
+        failed, _ = await middleware._call(runtime, action)
+        assert "Stagehand already initialized" in failed
+        assert action.await_count == 1
+        assert reconnect.await_count == 1
+        if recover:
+            captured, _ = await middleware._call(runtime, screenshot)
+            assert captured == b"screenshot"
+            assert screenshot.await_args is not None and screenshot.await_args.args == (fresh,)
+        else:
+            assert "extension reload denied" in failed
+            assert "stop browser retries for this run" in failed
+            assert key not in mda_browser._SESSIONS
+    finally:
+        await middleware.aafter_agent({"messages": []}, runtime)
+        if pending := mda_browser._RELEASES.pop(key, None):
+            pending.cancel()
 
 
 @pytest.mark.parametrize("cancel", ["none", "task", "masked"])

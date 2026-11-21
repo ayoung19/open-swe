@@ -28,6 +28,7 @@ from managed_deepagents.browser import (
 from pydantic import JsonValue
 from runtime_api.endpoint import call
 from runtime_api.loop import BROWSER, BrowserReport
+from runtime_api.mcp_secrets import McpResult
 
 from rt.backend import OpenSweBackend
 from rt.session_handoff import HeldSessions
@@ -102,7 +103,7 @@ class ReportedBrowserMiddleware(BrowserMiddleware):
             content, box = await self._call(runtime, partial(self._install, host, key, session))
         if content != _INSTALLED:
             logger.warning("Could not install a held browser session")
-            content = "Could not install the browser session."
+            content = f"Could not install the browser session: {McpResult(session, None).redacted(content)}"
         return _reply(runtime, "browser_run", content, box)
 
     async def _install(

@@ -335,14 +335,10 @@ class BrowserMiddleware(AgentMiddleware[BrowserState, Any, Any]):
         key, _ = self._where(runtime)
         return _browser_name(key)
 
-    async def _call(  # noqa: C901 - one flat chain of error handling
+    async def _call(  # noqa: C901, PLR0911 - one flat chain of error handling
         self, runtime: ManagedToolRuntime, fn: Callable[[_Session], Awaitable[T]]
     ) -> tuple[T | str, str | None]:
-        """Run ``fn`` on the run's session, and say which browser sandbox it ran on.
-        Errors go to the model; nothing is retried.
-
-        While the user has the window, the agent waits.
-        """
+        """Run ``fn`` once; recover a stale Stagehand client without replaying the operation."""
         # The handoff is asked about here too: after a restart no watcher says it ended.
         if (pending := _pending(runtime.state)) and await _handoff_status(pending) is None:
             return f"error: {_WITH_USER}", None
@@ -369,15 +365,40 @@ class BrowserMiddleware(AgentMiddleware[BrowserState, Any, Any]):
             except Exception as err:  # noqa: BLE001 - reported to the model
                 # The connection may be dead, unless the browser answered or the facade
                 # turned away run code that does not parse, with a plain SyntaxError.
+                failure = sanitize_error_message(f"{type(err).__name__}: {err}")
+                if isinstance(err, RPCError) and "already initialized" in str(err):
+                    return await self._recover_initialization(key, window, failure), box
                 if not isinstance(err, RPCError | SyntaxError):
                     await _release(key)
-                return f"error: {sanitize_error_message(f'{type(err).__name__}: {err}')}", box
+                return f"error: {failure}", box
             finally:
                 if (session := _SESSIONS.get(key)) and session.closing:
                     await _release(key)
                 if pending := _RELEASES.pop(key, None):
                     pending.cancel()
                 _RELEASES[key] = asyncio.create_task(_release_when_idle(key))
+
+    async def _recover_initialization(self, key: str, window: str, failure: str) -> str:
+        """Replace a stale client once without replaying the failed operation."""
+        attached = key in _SESSIONS
+        await _release(key)
+        if attached:
+            try:
+                _SESSIONS[key] = await _open(key, window, self.idle_ttl_seconds)
+            except Exception as err:  # noqa: BLE001 - reported to the model
+                failure += "; recovery failed: " + sanitize_error_message(
+                    f"{type(err).__name__}: {err}"
+                )
+            else:
+                return (
+                    f"error: {failure}. The browser connection was restored. "
+                    "The failed operation was not replayed; inspect the page "
+                    "before deciding what to do next."
+                )
+        return (
+            f"error: {failure}. Browser recovery is exhausted. "
+            "Record the failed browser outcome and stop browser retries for this run."
+        )
 
     def _files(self, runtime: ManagedToolRuntime) -> BackendProtocol:
         """The run's sandbox, or the agent's own files."""
